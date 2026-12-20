@@ -850,6 +850,12 @@ struct whisper_state {
 
     std::vector<ggml_backend_t> backends;
 
+    // backends used by the conv/encode, cross and decode graphs (subsets of `backends`, not owned)
+    // they differ only when the encoder and the decoder run on different GPU devices (gpu_device_dec)
+    std::vector<ggml_backend_t> backends_enc;
+    std::vector<ggml_backend_t> backends_cross;
+    std::vector<ggml_backend_t> backends_dec;
+
     // - stores meta info about the intermediate tensors into the `meta` buffers
     whisper_sched sched_conv;
     whisper_sched sched_encode;
@@ -1277,7 +1283,12 @@ static size_t aheads_masks_nbytes(struct whisper_aheads_masks & aheads_masks) {
     return size;
 }
 
-static ggml_backend_t whisper_backend_init_gpu(const whisper_context_params & params) {
+// [EXPERIMENTAL] the encoder runs on gpu_device and the decoder on gpu_device_dec
+static bool whisper_split_enc_dec(const whisper_context_params & params) {
+    return params.use_gpu && params.gpu_device_dec >= 0 && params.gpu_device_dec != params.gpu_device;
+}
+
+static ggml_backend_t whisper_backend_init_gpu(const whisper_context_params & params, int gpu_device) {
     ggml_log_set(g_state.log_callback, g_state.log_callback_user_data);
 
     ggml_backend_dev_t dev = nullptr;
@@ -1291,11 +1302,11 @@ static ggml_backend_t whisper_backend_init_gpu(const whisper_context_params & pa
             WHISPER_LOG_INFO("%s: device %zu: %s (type: %d)\n", __func__, i, dev_name, dev_type);
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                 WHISPER_LOG_INFO("%s: found GPU device %zu: %s (type: %d, cnt: %d)\n", __func__, i, dev_name, dev_type, cnt);
-                if (cnt == params.gpu_device) {
+                if (cnt == gpu_device) {
                     dev = dev_cur;
                 }
 
-                if (++cnt > params.gpu_device) {
+                if (++cnt > gpu_device) {
                     break;
                 }
             }
@@ -1319,10 +1330,18 @@ static ggml_backend_t whisper_backend_init_gpu(const whisper_context_params & pa
 static std::vector<ggml_backend_t> whisper_backend_init(const whisper_context_params & params) {
     std::vector<ggml_backend_t> result;
 
-    ggml_backend_t backend_gpu = whisper_backend_init_gpu(params);
+    ggml_backend_t backend_gpu = whisper_backend_init_gpu(params, params.gpu_device);
 
     if (backend_gpu) {
         result.push_back(backend_gpu);
+
+        // the decoder GPU, if any, goes right after the encoder GPU (see whisper_backends_split)
+        if (whisper_split_enc_dec(params)) {
+            ggml_backend_t backend_gpu_dec = whisper_backend_init_gpu(params, params.gpu_device_dec);
+            if (backend_gpu_dec) {
+                result.push_back(backend_gpu_dec);
+            }
+        }
     }
 
     // ACCEL backends
@@ -1346,6 +1365,44 @@ static std::vector<ggml_backend_t> whisper_backend_init(const whisper_context_pa
     result.push_back(backend_cpu);
 
     return result;
+}
+
+// [EXPERIMENTAL] select the backends used by each graph
+// with the encoder/decoder split, state.backends is [gpu_enc, gpu_dec, accel..., cpu] (see whisper_backend_init)
+static void whisper_backends_split(const whisper_context_params & params, whisper_state & state) {
+    const auto & backends = state.backends;
+
+    state.backends_enc   = backends;
+    state.backends_cross = backends;
+    state.backends_dec   = backends;
+
+    if (!whisper_split_enc_dec(params)) {
+        return;
+    }
+
+    bool has_gpu_dec = false;
+    if (backends.size() >= 3) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[1]);
+        const auto type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        has_gpu_dec = type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+
+    if (!has_gpu_dec) {
+        WHISPER_LOG_WARN("%s: decoder GPU device %d not available, encoder and decoder run on %s\n",
+                __func__, params.gpu_device_dec, ggml_backend_name(backends[0]));
+        return;
+    }
+
+    // conv + encoder: encoder GPU
+    state.backends_enc.erase(state.backends_enc.begin() + 1);
+
+    // decoder: decoder GPU
+    state.backends_dec.erase(state.backends_dec.begin());
+
+    // cross: decoder GPU first, the encoder GPU holds the encoder output (embd_enc)
+    std::swap(state.backends_cross[0], state.backends_cross[1]);
+
+    WHISPER_LOG_INFO("%s: encoder on %s, decoder on %s\n", __func__, ggml_backend_name(backends[0]), ggml_backend_name(backends[1]));
 }
 
 static bool whisper_backend_supports_buffers(const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_t> & buffers) {
@@ -1728,9 +1785,18 @@ static bool whisper_model_load(struct whisper_model_loader * loader, whisper_con
     // Create a list of available bufts, in priority order
     buft_list_t buft_list = make_buft_list(wctx.params);
 
+    // [EXPERIMENTAL] decoder and cross-attention weights on the decoder GPU device
+    buft_list_t buft_list_dec = buft_list;
+    if (whisper_split_enc_dec(wctx.params)) {
+        whisper_context_params params_dec = wctx.params;
+        params_dec.gpu_device = params_dec.gpu_device_dec;
+        buft_list_dec = make_buft_list(params_dec);
+    }
+
     auto create_tensor = [&](asr_tensor type, asr_system system, ggml_tensor * meta, int layer = 0) -> ggml_tensor * {
         ggml_op op = ASR_TENSOR_INFO.at(type);
-        ggml_backend_buffer_type_t buft = select_weight_buft(hparams, meta, op, buft_list);
+        const buft_list_t & buft_list_cur = system == ASR_SYSTEM_ENCODER ? buft_list : buft_list_dec;
+        ggml_backend_buffer_type_t buft = select_weight_buft(hparams, meta, op, buft_list_cur);
         if (!buft) {
             throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", ASR_TENSOR_NAMES.at(system).at(type)));
         }
@@ -3470,10 +3536,12 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         return nullptr;
     }
 
+    whisper_backends_split(ctx->params, *state);
+
     // at this point, we don't know yet how many decoders will be used
     // later during decoding, if more decoders are used, we will recreate the KV cache respectively
     state->kv_self_n_dec = 1;
-    if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+    if (!whisper_kv_cache_init(state->kv_self, state->backends_dec[0], ctx->itype,
                 ctx->model.hparams.n_text_state,
                 ctx->model.hparams.n_text_layer,
                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256))) {
@@ -3487,7 +3555,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         WHISPER_LOG_INFO("%s: kv self size  = %7.2f MB\n", __func__, memory_size / 1e6);
     }
 
-    if (!whisper_kv_cache_init(state->kv_cross, state->backends[0], ctx->itype,
+    if (!whisper_kv_cache_init(state->kv_cross, state->backends_dec[0], ctx->itype,
                 ctx->model.hparams.n_text_state,
                 ctx->model.hparams.n_text_layer,
                 GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
@@ -3501,7 +3569,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         WHISPER_LOG_INFO("%s: kv cross size = %7.2f MB\n", __func__, memory_size / 1e6);
     }
 
-    if (!whisper_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
+    if (!whisper_kv_cache_init(state->kv_pad, state->backends_enc[0], ctx->itype,
                 ctx->model.hparams.n_audio_state,
                 1,
                 GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
@@ -3517,7 +3585,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
 
     // [EXPERIMENTAL] Token-level timestamps with DTW
     if (ctx->params.dtw_token_timestamps) {
-        if (!aheads_masks_init(ctx->params, ctx->model.hparams, state->aheads_masks, state->backends[0])) {
+        if (!aheads_masks_init(ctx->params, ctx->model.hparams, state->aheads_masks, state->backends_dec[0])) {
             WHISPER_LOG_ERROR("%s: aheads_masks_init() failed for alignment heads masks\n", __func__);
             whisper_free_state(state);
             return nullptr;
@@ -3587,7 +3655,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
 
     // conv allocator
     {
-        bool ok = whisper_sched_graph_init(state->sched_conv, state->backends,
+        bool ok = whisper_sched_graph_init(state->sched_conv, state->backends_enc,
                 [&]() {
                     return whisper_build_graph_conv(*ctx, *state);
                 });
@@ -3603,7 +3671,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
 
     // encoder allocator
     if (!whisper_encode_external(*state)) {
-        bool ok = whisper_sched_graph_init(state->sched_encode, state->backends,
+        bool ok = whisper_sched_graph_init(state->sched_encode, state->backends_enc,
                 [&]() {
                     return whisper_build_graph_encoder(*ctx, *state);
                 });
@@ -3619,7 +3687,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
 
     // cross allocator
     if (!whisper_cross_external(*state)) {
-        bool ok = whisper_sched_graph_init(state->sched_cross, state->backends,
+        bool ok = whisper_sched_graph_init(state->sched_cross, state->backends_cross,
                 [&]() {
                     return whisper_build_graph_cross(*ctx, *state);
                 });
@@ -3635,7 +3703,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
 
     // decoder allocator
     {
-        bool ok = whisper_sched_graph_init(state->sched_decode, state->backends,
+        bool ok = whisper_sched_graph_init(state->sched_decode, state->backends_dec,
                 [&]() {
                     const auto & hparams = ctx->model.hparams;
 
@@ -3733,6 +3801,8 @@ struct whisper_context_params whisper_context_default_params() {
             /*.heads            =*/ NULL,
         },
         /*.dtw_mem_size         =*/ 1024*1024*128,
+
+        /*.gpu_device_dec       =*/ -1,
     };
     return result;
 }
@@ -3831,6 +3901,9 @@ struct whisper_context * whisper_init_with_params_no_state(struct whisper_model_
     WHISPER_LOG_INFO("%s: use gpu    = %d\n", __func__, params.use_gpu);
     WHISPER_LOG_INFO("%s: flash attn = %d\n", __func__, params.flash_attn);
     WHISPER_LOG_INFO("%s: gpu_device = %d\n", __func__, params.gpu_device);
+    if (whisper_split_enc_dec(params)) {
+        WHISPER_LOG_INFO("%s: gpu_device_dec = %d\n", __func__, params.gpu_device_dec);
+    }
     WHISPER_LOG_INFO("%s: dtw        = %d\n", __func__, params.dtw_token_timestamps);
     WHISPER_LOG_INFO("%s: devices    = %zu\n", __func__, ggml_backend_dev_count());
     WHISPER_LOG_INFO("%s: backends   = %zu\n", __func__, ggml_backend_reg_count());
@@ -7331,13 +7404,13 @@ int whisper_full_with_state(
                     const int factor = n_decoders_cur > 1 ? n_decoders_cur + 2 : 1;
                     const int n_ctx  = GGML_PAD(ctx->model.hparams.n_text_ctx, 256);
 
-                    if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+                    if (!whisper_kv_cache_init(state->kv_self, state->backends_dec[0], ctx->itype,
                                 ctx->model.hparams.n_text_state,
                                 ctx->model.hparams.n_text_layer,
                                 n_ctx*factor)) {
                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
                         // Re-init the kv cache to its initial state as we freed it above.
-                        if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+                        if (!whisper_kv_cache_init(state->kv_self, state->backends_dec[0], ctx->itype,
                                     ctx->model.hparams.n_text_state,
                                     ctx->model.hparams.n_text_layer,
                                     n_ctx)) {

@@ -5,6 +5,7 @@
 #include "grammar-parser.h"
 
 #include <cmath>
+#include <cctype>
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -79,6 +80,8 @@ struct whisper_params {
     bool use_gpu         = true;
     bool flash_attn      = true;
     int32_t gpu_device   = 0;
+    int32_t gpu_device_dec = -1;
+    std::string device   = "0"; // -dev ENC[,DEC], resolved to gpu_device / gpu_device_dec once the backends are loaded
     bool suppress_nst    = false;
     bool carry_initial_prompt = false;
 
@@ -132,7 +135,7 @@ static char * requires_value_error(const std::string & arg) {
 
 static bool whisper_params_parse(int argc, char ** argv, whisper_params & params) {
     if (const char * env_device = std::getenv("WHISPER_ARG_DEVICE")) {
-        params.gpu_device = std::stoi(env_device);
+        params.device = env_device;
     }
 
     for (int i = 1; i < argc; i++) {
@@ -205,7 +208,7 @@ static bool whisper_params_parse(int argc, char ** argv, whisper_params & params
         else if (arg == "-dtw"  || arg == "--dtw")                  { params.dtw             = ARGV_NEXT; }
         else if (arg == "-ls"   || arg == "--log-score")            { params.log_score       = true; }
         else if (arg == "-ng"   || arg == "--no-gpu")               { params.use_gpu         = false; }
-        else if (arg == "-dev"  || arg == "--device")               { params.gpu_device      = std::stoi(ARGV_NEXT); }
+        else if (arg == "-dev"  || arg == "--device")               { params.device          = ARGV_NEXT; }
         else if (arg == "-fa"   || arg == "--flash-attn")           { params.flash_attn      = true; }
         else if (arg == "-nfa"  || arg == "--no-flash-attn")        { params.flash_attn      = false; }
         else if (arg == "-sns"  || arg == "--suppress-nst")         { params.suppress_nst    = true; }
@@ -288,7 +291,8 @@ static void whisper_print_usage(int /*argc*/, char ** argv, const whisper_params
     fprintf(stderr, "  -dtw MODEL --dtw MODEL            [%-7s] compute token-level timestamps\n",                 params.dtw.c_str());
     fprintf(stderr, "  -ls,       --log-score            [%-7s] log best decoder scores of tokens\n",              params.log_score?"true":"false");
     fprintf(stderr, "  -ng,       --no-gpu               [%-7s] disable GPU\n",                                    params.use_gpu ? "false" : "true");
-    fprintf(stderr, "  -dev N,    --device N             [%-7d] GPU device ID (default: 0)\n",                     params.gpu_device);
+    fprintf(stderr, "  -dev D,    --device D             [%-7s] GPU device, by ID or name (e.g. 0, HTP0)\n",       params.device.c_str());
+    fprintf(stderr, "                                              [EXPERIMENTAL] D1,D2 runs the encoder on D1 and the decoder on D2 (e.g. HTP0,HTP1)\n");
     fprintf(stderr, "  -fa,       --flash-attn           [%-7s] enable flash attention\n",                         params.flash_attn ? "true" : "false");
     fprintf(stderr, "  -nfa,      --no-flash-attn        [%-7s] disable flash attention\n",                        params.flash_attn ? "false" : "true");
     fprintf(stderr, "  -sns,      --suppress-nst         [%-7s] suppress non-speech tokens\n",                     params.suppress_nst ? "true" : "false");
@@ -994,6 +998,27 @@ static void output_lrc(struct whisper_context * ctx, std::ostream & fout, const 
 
 static void cb_log_disable(enum ggml_log_level , const char * , void * ) { }
 
+// GPU device given by ID ("1") or by name ("HTP1") -> ID among the GPU devices, -1 if not found
+static int gpu_device_index(const std::string & dev) {
+    if (!dev.empty() && std::all_of(dev.begin(), dev.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return std::stoi(dev);
+    }
+
+    int cnt = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev_cur);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (dev == ggml_backend_dev_name(dev_cur)) {
+                return cnt;
+            }
+            cnt++;
+        }
+    }
+
+    return -1;
+}
+
 int main(int argc, char ** argv) {
 #if defined(_WIN32)
     // Set the console output code page to UTF-8, while command line arguments
@@ -1085,11 +1110,33 @@ int main(int argc, char ** argv) {
 
     ggml_backend_load_all();
 
+    // -dev ENC[,DEC]
+    {
+        const size_t pos = params.device.find(',');
+
+        const std::string dev_enc = params.device.substr(0, pos);
+        params.gpu_device = gpu_device_index(dev_enc);
+        if (params.gpu_device < 0) {
+            fprintf(stderr, "error: unknown GPU device '%s'\n", dev_enc.c_str());
+            return 1;
+        }
+
+        if (pos != std::string::npos) {
+            const std::string dev_dec = params.device.substr(pos + 1);
+            params.gpu_device_dec = gpu_device_index(dev_dec);
+            if (params.gpu_device_dec < 0) {
+                fprintf(stderr, "error: unknown GPU device '%s'\n", dev_dec.c_str());
+                return 1;
+            }
+        }
+    }
+
     // whisper init
     struct whisper_context_params cparams = whisper_context_default_params();
 
     cparams.use_gpu    = params.use_gpu;
     cparams.gpu_device = params.gpu_device;
+    cparams.gpu_device_dec = params.gpu_device_dec;
     cparams.flash_attn = params.flash_attn;
 
     if (!params.dtw.empty()) {

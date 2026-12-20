@@ -126,6 +126,10 @@ extern "C" {
         struct whisper_aheads dtw_aheads;
 
         size_t dtw_mem_size; // TODO: remove
+
+        // [EXPERIMENTAL] GPU device for the decoder (-1: same as gpu_device)
+        // when set, the encoder runs on gpu_device and the decoder on gpu_device_dec
+        int   gpu_device_dec;
     };
 
     typedef struct whisper_token_data {
